@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from everyvoice import logger
+from everyvoice.base_cli.checkpoint_resume import log_restored_weights
 from monotonic_align import mask_from_lens
 from munch import Munch
 from torch.optim import AdamW
@@ -383,6 +384,7 @@ class StyleTTS2(L.LightningModule):
                         ignore_modules=list(_ignore),
                     )
                 self.predictor_encoder = copy.deepcopy(self.style_encoder)
+                self._log_restored_weights(first_stage_path)
                 # load_checkpoint (legacy path) calls .eval() on all networks;
                 # reset to train mode so trainable RNN layers (predictor etc.)
                 # can backpropagate correctly.
@@ -432,6 +434,11 @@ class StyleTTS2(L.LightningModule):
         )
         if sigma_data is not None:
             self._set_sigma_data(sigma_data)
+        self._log_restored_weights(path)
+
+    def _log_restored_weights(self, path: str) -> None:
+        if self.global_rank == 0:
+            log_restored_weights(path)
 
     def _freeze_for_mode(self):
         """Freeze parameters never trained in this mode.

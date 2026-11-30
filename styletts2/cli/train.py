@@ -49,7 +49,7 @@ def train(
 
         import lightning as L
         from everyvoice.base_cli.checkpoint_io import atomic_checkpoint_io
-        from everyvoice.base_cli.slurm import (
+        from everyvoice.base_cli.checkpoint_resume import (
             check_training_left,
             resolve_resume_ckpt,
             save_requeue_ckpt_to_last,

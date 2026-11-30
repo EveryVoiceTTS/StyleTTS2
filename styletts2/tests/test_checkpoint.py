@@ -228,11 +228,17 @@ class TestWeightsOnlyFinetune:
     training.finetune_mode: weights-only, the default."""
 
     def test_loads_weights_and_sigma_data(self, tmp_path):
+        from everyvoice.tests.stubs import capture_logs, flatten_log
+
         source = build_model()
         path = tmp_path / "source.ckpt"
         torch.save(saved_checkpoint(source, sigma_data=0.42), path)
-        model = build_model(
-            mode="finetune", restore_full_state=False, pretrained_model=str(path)
+        with capture_logs() as logs:
+            model = build_model(
+                mode="finetune", restore_full_state=False, pretrained_model=str(path)
+            )
+        assert f"Restored model weights from the checkpoint at {path}" in flatten_log(
+            "".join(logs)
         )
         for name, value in source.decoder.state_dict().items():
             assert torch.equal(model.decoder.state_dict()[name], value), name
