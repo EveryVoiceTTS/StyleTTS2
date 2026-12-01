@@ -26,6 +26,7 @@ def train(
     devices: str,
     nodes: int,
     strategy: str,
+    auto_resume: bool,
 ):
     from everyvoice.utils import spinner
 
@@ -40,10 +41,17 @@ def train(
             )
 
         import lightning as L
+        from everyvoice.base_cli.checkpoint_io import atomic_checkpoint_io
+        from everyvoice.base_cli.checkpoint_resume import (
+            check_training_left,
+            resolve_resume_ckpt,
+            save_requeue_ckpt_to_last,
+        )
         from everyvoice.base_cli.helpers import save_configuration_to_log_dir
         from everyvoice.text.lookups import lookuptables_from_config
         from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
         from lightning.pytorch.loggers import TensorBoardLogger
+        from lightning.pytorch.plugins.io import TorchCheckpointIO
         from lightning.pytorch.strategies import DDPStrategy
 
         from ..ev_config.translation import to_native_config
@@ -68,6 +76,28 @@ def train(
     )
 
     log_dir = native_config["log_dir"]
+    ckpt_dir = os.path.join(log_dir, "checkpoints")
+    # Stage 1 and stage 2 share the same checkpoints dir; name the "last"
+    # checkpoint per-mode so stage 2 doesn't replace stage 1's checkpoint.
+    mode_ckpt_names = {
+        TrainingMode.first: "stage-1-last",
+        TrainingMode.second: "stage-2-last",
+        TrainingMode.finetune: "finetune-last",
+    }
+    resume_ckpt = resolve_resume_ckpt(
+        auto_resume,
+        os.path.join(ckpt_dir, mode_ckpt_names[mode] + ModelCheckpoint.FILE_EXTENSION),
+        tr.finetune_checkpoint,
+    )
+    if (
+        resume_ckpt is None
+        and tr.finetune_checkpoint
+        and not os.path.exists(tr.finetune_checkpoint)
+    ):
+        sys.exit(
+            f"ERROR: finetune_checkpoint '{tr.finetune_checkpoint}' does not exist."
+        )
+
     os.makedirs(log_dir, exist_ok=True)
     if config_file is not None:
         shutil.copy(str(config_file), os.path.join(log_dir, Path(config_file).name))
@@ -90,8 +120,9 @@ def train(
         sub_dir=mode_sub_dirs[mode],
     )
 
-    ckpt_dir = os.path.join(log_dir, "checkpoints")
-    ckpt_filename = f"epoch_{mode.value}_" + "{epoch:05d}"
+    # Include the step so a mid-epoch save (every_n_train_steps) never
+    # overwrites the checkpoint saved at the end of the previous epoch.
+    ckpt_filename = f"epoch_{mode.value}_" + "{epoch:05d}-{step}"
     # Always keep the last checkpoint regardless of performance.
     last_ckpt_callback = ModelCheckpoint(
         dirpath=ckpt_dir,
@@ -100,16 +131,9 @@ def train(
         save_last=True,
         every_n_train_steps=tr.ckpt_steps,
         every_n_epochs=tr.ckpt_epochs,
-        enable_version_counter=True,
+        enable_version_counter=False,
         save_on_train_epoch_end=True,
     )
-    # Stage 1 and stage 2 share the same checkpoints dir; name the "last"
-    # checkpoint per-mode so stage 2 doesn't replace stage 1's checkpoint.
-    mode_ckpt_names = {
-        TrainingMode.first: "stage-1-last",
-        TrainingMode.second: "stage-2-last",
-        TrainingMode.finetune: "finetune-last",
-    }
     last_ckpt_callback.CHECKPOINT_NAME_LAST = mode_ckpt_names[mode]
     # Keep only the top-k checkpoints ranked by val/mel (lower is better).
     monitored_ckpt_callback = ModelCheckpoint(
@@ -148,15 +172,38 @@ def train(
         callbacks=[monitored_ckpt_callback, last_ckpt_callback, lr_monitor],
         log_every_n_steps=native_config.get("log_interval", 10),
         enable_progress_bar=True,
+        plugins=[atomic_checkpoint_io(TorchCheckpointIO)],
     )
+    save_requeue_ckpt_to_last(trainer, last_ckpt_callback)
+
+    finetune_ckpt = str(tr.finetune_checkpoint) if tr.finetune_checkpoint else None
+    if resume_ckpt is not None:
+        # Continue this experiment from its own last checkpoint
+        full_state_ckpt: str | None = str(resume_ckpt)
+    elif finetune_ckpt is not None and tr.finetune_mode == "full-state":
+        # Start a new experiment continuing another run's full training state
+        full_state_ckpt = finetune_ckpt
+        ckpt = torch.load(
+            finetune_ckpt, map_location="cpu", weights_only=True, mmap=True
+        )
+        max_epochs_setting = (
+            "training.epochs_1st"
+            if mode == TrainingMode.first
+            else (
+                "training.epochs_2nd"
+                if mode == TrainingMode.second
+                else "training.max_epochs"
+            )
+        )
+        check_training_left(ckpt, finetune_ckpt, None, max_epochs, max_epochs_setting)
+        del ckpt
+    else:
+        # From scratch, or weights only from finetune_checkpoint (loaded in
+        # StyleTTS2.setup())
+        full_state_ckpt = None
 
     datamodule = StyleTTS2DataModule(native_config, load_for_everyvoice=True)
-    model = StyleTTS2(native_config, mode=mode.value)
-
-    resume_ckpt = (
-        str(tr.finetune_checkpoint)
-        if tr.finetune_checkpoint and os.path.exists(tr.finetune_checkpoint)
-        else None
+    model = StyleTTS2(
+        native_config, mode=mode.value, restore_full_state=full_state_ckpt is not None
     )
-
-    trainer.fit(model, datamodule=datamodule, ckpt_path=resume_ckpt)
+    trainer.fit(model, datamodule=datamodule, ckpt_path=full_state_ckpt)
