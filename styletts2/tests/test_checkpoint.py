@@ -180,6 +180,7 @@ def saved_checkpoint(model, sigma_data=None) -> dict:
     return torch.load(buffer, weights_only=True)
 
 
+@pytest.mark.filterwarnings("ignore:.*mel filterbank has all zero values.*:UserWarning")
 class TestResumeFromCheckpoint:
     """on_load_checkpoint on a module built from a config, i.e. when training
     continues a checkpoint's full training state."""
@@ -223,6 +224,7 @@ class TestResumeFromCheckpoint:
         assert model.diffusion.diffusion.sigma_data == 0.42
 
 
+@pytest.mark.filterwarnings("ignore:.*mel filterbank has all zero values.*:UserWarning")
 class TestWeightsOnlyFinetune:
     """setup() with training.finetune_checkpoint (pretrained_model) and
     training.finetune_mode: weights-only, the default."""
