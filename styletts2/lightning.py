@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from everyvoice import logger
+from everyvoice.base_cli.checkpoint_resume import log_restored_weights
 from monotonic_align import mask_from_lens
 from munch import Munch
 from torch.optim import AdamW
@@ -216,17 +217,26 @@ class StyleTTS2(L.LightningModule):
     Args:
         config: parsed YAML config dict.
         mode: one of ``'first'``, ``'second'``, or ``'finetune'``.
+        restore_full_state: True when trainer.fit() restores the full training
+            state from a checkpoint (ckpt_path), so setup() doesn't load the
+            starting weights (pretrained_model or first_stage_path).
     """
 
     _VERSION: str = "1.1"
 
-    def __init__(self, config: dict | None = None, mode: str = "first"):
+    def __init__(
+        self,
+        config: dict | None = None,
+        mode: str = "first",
+        restore_full_state: bool = False,
+    ):
         super().__init__()
 
         assert mode in ("first", "second", "finetune"), f"Unknown mode: {mode}"
         self.automatic_optimization = False
         self.config = config
         self.mode = mode
+        self.restore_full_state = restore_full_state
 
         # If loading from a checkpoint, we have to first load an empty config, and then initialize in on_load_checkpoint
         if self.config is not None:
@@ -327,10 +337,21 @@ class StyleTTS2(L.LightningModule):
             sig=getattr(p, "sig", 1.5),
         )
 
+        if not self.restore_full_state:
+            self._load_starting_weights()
+
+        self._freeze_for_mode()
+
+    def _load_starting_weights(self):
+        """Load the weights this run starts from, without any training state:
+        pretrained_model (training.finetune_checkpoint) if it is set, otherwise
+        the Stage 1 weights for Stage 2 / finetune."""
+        assert self.config is not None
+        pretrained_model = self.config.get("pretrained_model", "")
+        if pretrained_model:
+            self._load_pretrained_model(pretrained_model)
         # Stage 2 / finetune: load Stage 1 weights (weights only, not optimizer state)
-        if self.mode in ("second", "finetune") and not self.config.get(
-            "pretrained_model", ""
-        ):
+        elif self.mode in ("second", "finetune"):
             first_stage_path = self.config.get("first_stage_path", "")
             if first_stage_path and not os.path.isabs(first_stage_path):
                 first_stage_path = os.path.join(
@@ -352,18 +373,7 @@ class StyleTTS2(L.LightningModule):
                 )
                 if "state_dict" in state:
                     # Lightning checkpoint: extract per-submodule state dicts
-                    for key in self._net_keys:
-                        if key in _ignore:
-                            continue
-                        prefix = key + "."
-                        sub_sd = {
-                            k[len(prefix) :]: v
-                            for k, v in state["state_dict"].items()
-                            if k.startswith(prefix)
-                        }
-                        if sub_sd:
-                            getattr(self, key).load_state_dict(sub_sd, strict=False)
-                            print(f"{key} loaded")
+                    self._load_net_state_dicts(state["state_dict"], ignore=_ignore)
                 else:
                     # Legacy format (original train_first.py checkpoints)
                     load_checkpoint(
@@ -374,6 +384,7 @@ class StyleTTS2(L.LightningModule):
                         ignore_modules=list(_ignore),
                     )
                 self.predictor_encoder = copy.deepcopy(self.style_encoder)
+                self._log_restored_weights(first_stage_path)
                 # load_checkpoint (legacy path) calls .eval() on all networks;
                 # reset to train mode so trainable RNN layers (predictor etc.)
                 # can backpropagate correctly.
@@ -384,7 +395,50 @@ class StyleTTS2(L.LightningModule):
                     "Set pretrained_model in config to load a Stage 2 checkpoint directly."
                 )
 
-        self._freeze_for_mode()
+    def _load_net_state_dicts(self, state_dict: dict, ignore=()) -> None:
+        """Load each sub-network's weights from a Lightning checkpoint's state_dict."""
+        for key in self._net_keys:
+            if key in ignore:
+                continue
+            prefix = key + "."
+            sub_sd = {
+                k[len(prefix) :]: v
+                for k, v in state_dict.items()
+                if k.startswith(prefix)
+            }
+            if sub_sd:
+                getattr(self, key).load_state_dict(sub_sd, strict=False)
+                print(f"{key} loaded")
+
+    def _load_pretrained_model(self, path: str) -> None:
+        """Load the weights of the EveryVoice StyleTTS2 checkpoint at path, and
+        the sigma_data its training estimated, without its training state."""
+        state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        if not (
+            isinstance(state, dict)
+            and "state_dict" in state
+            and "config" in state.get("hyper_parameters", {})
+        ):
+            raise ValueError(
+                f"'{path}' isn't an EveryVoice StyleTTS2 checkpoint: it has no "
+                "'state_dict' and 'hyper_parameters' config. Checkpoints from the "
+                "original StyleTTS2 code need to be converted first."
+            )
+        self._load_net_state_dicts(state["state_dict"])
+        sigma_data = (
+            state["hyper_parameters"]["config"]
+            .get("model_params", {})
+            .get("diffusion", {})
+            .get("dist", {})
+            .get("sigma_data")
+        )
+        if sigma_data is not None:
+            self._set_sigma_data(sigma_data)
+        self._log_restored_weights(path)
+
+    def _log_restored_weights(self, path: str) -> None:
+        if self.global_rank == 0:
+            log_restored_weights(path)
 
     def _freeze_for_mode(self):
         """Freeze parameters never trained in this mode.
@@ -394,9 +448,8 @@ class StyleTTS2(L.LightningModule):
         overhead of find_unused_parameters=True.
 
         Must be re-run any time the sub-networks are rebuilt (e.g. by
-        on_load_checkpoint(), which reconstructs them via
-        initialize_from_config() and would otherwise silently undo the
-        freezing applied here from setup()).
+        on_load_checkpoint() on an empty module, which builds them via
+        initialize_from_config()).
         """
         if self.mode == "first":
             for key in (
@@ -415,29 +468,44 @@ class StyleTTS2(L.LightningModule):
                 net.requires_grad_(False)
 
     def on_load_checkpoint(self, checkpoint):
-        """Deserialize the checkpoint hyperparameters."""
+        """Deserialize the checkpoint hyperparameters.
+
+        A module created empty (StyleTTS2(), e.g. for synthesis) is built from
+        the checkpoint's config and mode. A module built from a config is
+        resuming training: it keeps its config, mode and sub-networks as
+        setup() left them, and takes only the estimated sigma_data from the
+        checkpoint.
+        """
         checkpoint = self.check_and_upgrade_checkpoint(checkpoint)
 
         hp = checkpoint.get("hyper_parameters", {})
         raw_config = hp["config"]
 
-        # New checkpoints store ev_config as a JSON-safe dict (via
-        # model_checkpoint_dump).  Old checkpoints stored the pydantic object
-        # directly.  Reconstruct when necessary so the rest of the code always
-        # gets a StyleTTS2Config instance.
-        if isinstance(raw_config.get("ev_config"), dict):
-            from .ev_config import StyleTTS2Config
+        if self.config is None:
+            # New checkpoints store ev_config as a JSON-safe dict (via
+            # model_checkpoint_dump).  Old checkpoints stored the pydantic object
+            # directly.  Reconstruct when necessary so the rest of the code always
+            # gets a StyleTTS2Config instance.
+            if isinstance(raw_config.get("ev_config"), dict):
+                from .ev_config import StyleTTS2Config
 
-            raw_config = dict(raw_config)
-            raw_config["ev_config"] = StyleTTS2Config.model_validate(
-                raw_config["ev_config"]
+                raw_config = dict(raw_config)
+                raw_config["ev_config"] = StyleTTS2Config.from_checkpoint_dump(
+                    raw_config["ev_config"]
+                )
+
+            self.config = raw_config
+            self.mode = hp.get("mode", self.mode)
+
+            self.initialize_from_config(self.config, load_pretrained_weights=False)
+            self._freeze_for_mode()
+        else:
+            self._check_resume_compatible(raw_config, hp.get("mode"))
+            sigma_data = raw_config["model_params"]["diffusion"]["dist"].get(
+                "sigma_data"
             )
-
-        self.config = raw_config
-        self.mode = hp.get("mode", self.mode)
-
-        self.initialize_from_config(self.config, load_pretrained_weights=False)
-        self._freeze_for_mode()
+            if sigma_data is not None:
+                self._set_sigma_data(sigma_data)
 
         # Older checkpoints may have WavLM weights (wl.wavlm.*).  Drop them
         # before Lightning applies the state dict — they are unused at synthesis
@@ -449,20 +517,91 @@ class StyleTTS2(L.LightningModule):
             if not k.startswith("wl.wavlm.")
         }
 
+    def _set_sigma_data(self, sigma_data: float) -> None:
+        """Use sigma_data, e.g. estimated by an earlier run, for the diffusion model."""
+        assert self.config is not None
+        self.config["model_params"]["diffusion"]["dist"]["sigma_data"] = float(
+            sigma_data
+        )
+        self.diffusion.diffusion.sigma_data = float(sigma_data)
+
+    def _check_resume_compatible(self, ckpt_config: dict, ckpt_mode: str | None):
+        """Raise if this module can't continue the full training state of a
+        checkpoint saved with ckpt_config and ckpt_mode.
+
+        A full restore loads the checkpoint's optimizer and scheduler state over
+        the optimizers configure_optimizers() builds, so optimizer changes would
+        be silently ignored. The mode and the architecture decide which
+        parameters are trained, so changing them makes the restore fail.
+        """
+        if ckpt_mode is not None and ckpt_mode != self.mode:
+            raise ValueError(
+                f"This checkpoint was saved by '--mode {ckpt_mode}' training, so continuing "
+                f"it needs '--mode {ckpt_mode}', not '--mode {self.mode}'. To start "
+                f"'--mode {self.mode}' training from its weights, set "
+                "training.finetune_checkpoint in a new experiment, with "
+                "training.finetune_mode: weights-only (the default)."
+            )
+        assert self.config is not None
+
+        def without_sigma_data(model_params: dict) -> dict:
+            model_params = copy.deepcopy(model_params)
+            model_params.get("diffusion", {}).get("dist", {}).pop("sigma_data", None)
+            return model_params
+
+        sections = {
+            "optimizer_params": (
+                ckpt_config.get("optimizer_params", {}),
+                self.config.get("optimizer_params", {}),
+            ),
+            "model_params": (
+                without_sigma_data(ckpt_config.get("model_params", {})),
+                without_sigma_data(self.config.get("model_params", {})),
+            ),
+        }
+        changed = [
+            name
+            for name, (ckpt_section, live_section) in sections.items()
+            if self._config_to_checkpoint_safe(ckpt_section)
+            != self._config_to_checkpoint_safe(live_section)
+        ]
+        if changed:
+            details = "\n".join(
+                f"  {name}: checkpoint {sections[name][0]!r}, config {sections[name][1]!r}"
+                for name in changed
+            )
+            raise ValueError(
+                "Your configuration changes settings that can't change when training "
+                f"continues from a checkpoint's full training state:\n{details}\n"
+                "The checkpoint's optimizer and learning rate schedule are restored as "
+                "they are. Either revert these settings, or start a new experiment with "
+                "training.finetune_checkpoint set to this checkpoint and "
+                "training.finetune_mode: weights-only (the default) to load only its weights."
+            )
+
     @staticmethod
     def _config_to_checkpoint_safe(config: dict) -> dict:
         """Recursively convert a native config dict to a JSON-safe representation.
 
-        Pydantic models are serialized via model_dump(mode='json'), which
-        converts Enums to their values and Paths to strings.  The result is then
-        recursed to catch any remaining non-primitive types.  Plain Path and Enum
-        values that appear outside pydantic models are also converted.  The result
+        EveryVoice configs (ev_config) are serialized via model_checkpoint_dump(),
+        which removes all their paths, as for FastSpeech2 and HiFiGAN checkpoints:
+        loading a checkpoint validates its config, and validating a directory path
+        that doesn't exist creates it.  Other pydantic models are serialized via
+        model_dump(mode='json').  The result is then recursed to convert the
+        remaining non-primitive types: Enums to their values, and Paths to
+        strings.  The paths in the native config, e.g., pretrained_asr's
+        local_config, are kept as strings: they are not validated on load, and
+        building the model from a checkpoint needs some of them.  The result
         contains only built-in Python types, so torch.load(weights_only=True) can
         deserialise it.
         """
         import enum
         from pathlib import Path
 
+        from everyvoice.config.shared_types import ConfigModel
+
+        if isinstance(config, ConfigModel):
+            return StyleTTS2._config_to_checkpoint_safe(config.model_checkpoint_dump())
         if hasattr(config, "model_dump"):
             return StyleTTS2._config_to_checkpoint_safe(config.model_dump(mode="json"))
         if isinstance(config, dict):
@@ -1229,6 +1368,11 @@ class StyleTTS2(L.LightningModule):
 
         # -- SLM adversarial pass (joint epoch / finetune) ---------------
         d_loss_slm = loss_gen_lm = 0.0
+        if (epoch >= self.joint_epoch or is_ft) and self._slmadv is None:
+            raise RuntimeError(
+                "The SLM adversarial loss is not set up: setup('fit') must run "
+                "before training, and nothing may reset it afterwards."
+            )
         if (epoch >= self.joint_epoch or is_ft) and self._slmadv is not None:
             use_ind = np.random.rand() < 0.5
             rt = texts if use_ind else ref_texts
