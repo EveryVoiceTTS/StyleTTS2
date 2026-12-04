@@ -1,11 +1,10 @@
 import os
 import shutil
-import sys
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from everyvoice.exceptions import DependencyError
+from everyvoice.exceptions import ConfigError, DependencyError, ModelError
 
 if TYPE_CHECKING:
     from ..ev_config import StyleTTS2Config
@@ -62,7 +61,7 @@ def train(
 
     lang2id, _ = lookuptables_from_config(ev_config)
     if ev_config.model.multilingual and not lang2id:
-        sys.exit(
+        raise ConfigError(
             "ERROR: model.multilingual is true but no 'language' values were "
             "found in your training/validation filelists."
         )
@@ -94,7 +93,7 @@ def train(
         and tr.finetune_checkpoint
         and not os.path.exists(tr.finetune_checkpoint)
     ):
-        sys.exit(
+        raise ModelError(
             f"ERROR: finetune_checkpoint '{tr.finetune_checkpoint}' does not exist."
         )
 
