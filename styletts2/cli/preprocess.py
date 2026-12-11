@@ -12,7 +12,7 @@ from .. import core
 
 @merge_args(preprocess_base_command_interface)
 def preprocess(
-    steps: Annotated[
+    steps: Annotated[  # type: ignore[valid-type]
         list[make_enum(core.PREPROCESS_CATEGORIES)],  # type: ignore[valid-type]
         typer.Option(
             "-s",

@@ -57,7 +57,7 @@ def train(
     accelerator: str = "auto",
     devices: str | int = "auto",
     nodes: int = 1,
-    strategy: str = "ddp",
+    strategy: str = "auto",
     auto_resume: bool = False,
 ):
     """Train an end-to-end (StyleTTS2) model
