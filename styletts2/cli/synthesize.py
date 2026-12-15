@@ -11,7 +11,6 @@ from pathlib import Path
 
 import typer
 from everyvoice import logger
-from everyvoice.base_cli import command, default_typer_args
 from everyvoice.base_cli.interfaces import typer_file_option
 from everyvoice.config.type_definitions import (
     DatasetTextRepresentation,
@@ -20,7 +19,7 @@ from everyvoice.config.type_definitions import (
 
 
 def load_styletts2_model(model_path: Path, device):
-    """Load a StyleTTS2 model and mel transform from a checkpoint."""
+    """Load a StyleTTS2 model and mel transform from a checkpoint"""
     import torch
 
     from ..lightning import StyleTTS2
@@ -44,7 +43,7 @@ def load_reference_style(
     reference_path: Path,
     device,
 ):
-    """Load a reference audio file and return a pre-computed style encoding.
+    """Load a reference audio file and return a pre-computed style encoding
 
     Runs ``_load_reference_mel`` then ``model._encode_reference``, returning
     ``ref_s`` of shape ``[1, 256]`` on ``device``.  Call this at startup to
@@ -74,7 +73,7 @@ def synthesize_one(
     language: str | None = None,
     text_representation: DatasetTextRepresentation | None = None,
 ):
-    """Synthesize a single utterance and return a float32 numpy waveform.
+    """Synthesize a single utterance and return a float32 numpy waveform
 
     Works only with stage-2 (or finetune) checkpoints that include the
     diffusion sampler.  Stage-1 checkpoints will raise an AttributeError
@@ -120,14 +119,7 @@ def synthesize_one(
 # CLI command
 # ---------------------------------------------------------------------------
 
-app = typer.Typer(**default_typer_args)
 
-
-@command(
-    app,
-    name="text-to-wav",
-    short_help="Synthesize audio from text using a trained StyleTTS2 model",
-)
 def synthesize(
     model_path: Path = typer.Argument(
         ...,
@@ -180,7 +172,7 @@ def synthesize(
         " other metadata, e.g. 'LJ050-0269--LJ--eng--ckpt=100000--pred.wav'."
         " Use --simple-filenames to write just 'LJ050-0269.wav' instead.",
     ),
-    output_type: list[SynthesizeOutputFormats] = typer.Option(
+    output_types: list[SynthesizeOutputFormats] = typer.Option(
         [SynthesizeOutputFormats.wav],
         "--output-type",
         metavar="<format>",
@@ -238,47 +230,45 @@ def synthesize(
         help="Blend weight for prosody style (0 = pure reference, 1 = pure diffusion).",
     ),
 ):
-    """Synthesize audio from text using a trained StyleTTS2 model.
+    """Synthesize audio from text using a trained StyleTTS2 model
 
     Examples:
 
-    **everyvoice synthesize text-to-wav logs_and_checkpoints/.../stage-2-last.ckpt \\
+    **styletts2 synthesize logs_and_checkpoints/.../stage-2-last.ckpt \\
         --reference path/to/reference.wav \\
         --text "Hello world" --text "How are you?"**
 
     Or, for batch synthesis from a filelist:
 
-    **everyvoice synthesize text-to-wav logs_and_checkpoints/.../stage-2-last.ckpt \\
+    **styletts2 synthesize logs_and_checkpoints/.../stage-2-last.ckpt \\
         --reference path/to/reference.wav --filelist my_filelist.psv --simple-filenames**
     """
     # Do argument error checking before doing expensive imports
     if text and filelist:
-        print(
+        raise typer.BadParameter(
             "Got arguments for both --text and --filelist."
-            " You can only synthesize using one of these options",
-            file=sys.stderr,
+            " You can only synthesize using one of these options"
         )
-        sys.exit(1)
     if not text and not filelist:
-        print("You must define either --text or --filelist", file=sys.stderr)
-        sys.exit(1)
+        raise typer.BadParameter("You must define either --text or --filelist")
     if text and reference is None:
-        print(
-            "Missing --reference option, which is required when using --text.",
-            file=sys.stderr,
+        raise typer.BadParameter(
+            "Missing --reference option, which is required when using --text."
         )
-        sys.exit(1)
 
-    import lightning as L
-    import torch
+    from everyvoice.utils import spinner
 
-    from .utils_heavy import (
-        StyleTTS2SynthesisDataModule,
-        build_filelist_entries,
-        build_text_entries,
-        get_styletts2_synthesis_output_callbacks,
-        get_styletts2_text_split_params,
-    )
+    with spinner():
+        import lightning as L
+        import torch
+
+        from .utils_heavy import (
+            StyleTTS2SynthesisDataModule,
+            build_filelist_entries,
+            build_text_entries,
+            get_styletts2_synthesis_output_callbacks,
+            get_styletts2_text_split_params,
+        )
 
     device = torch.device(
         "cuda"
@@ -294,6 +284,10 @@ def synthesize(
     model._mel_transform = mel_transform
 
     language = language or next(iter(model.lang2id.keys()), None)
+    if language is None:
+        raise typer.BadParameter(
+            "Cannot determine the default language, please provide the --language option."
+        )
 
     state = torch.load(model_path, map_location="cpu", weights_only=True)
     global_step = int(state.get("global_step", 0))
@@ -337,7 +331,7 @@ def synthesize(
         sys.exit(1)
 
     callbacks = get_styletts2_synthesis_output_callbacks(
-        output_type,
+        output_types,
         output_dir,
         global_step,
         model.sr,

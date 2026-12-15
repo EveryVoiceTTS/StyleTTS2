@@ -12,7 +12,7 @@ def fetch_pretrained(
         file_okay=True,
     ),
 ):
-    """Download StyleTTS2 pretrained model weights from HuggingFace.
+    """Download StyleTTS2 pretrained model weights from HuggingFace
 
     Run this command on a node with internet access before submitting a GPU
     training job.  The files are stored in the HuggingFace hub cache and are
@@ -20,7 +20,7 @@ def fetch_pretrained(
 
     Example:
 
-    **everyvoice fetch-pretrained text-to-wav config/everyvoice-text-to-wav-config.yaml**
+    **styletts2 fetch-pretrained config/everyvoice-text-to-wav-config.yaml**
     """
     from everyvoice.model.e2e.StyleTTS2_lightning.styletts2.ev_config import (
         StyleTTS2Config,

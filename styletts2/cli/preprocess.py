@@ -1,58 +1,42 @@
-from enum import Enum
-from pathlib import Path
+import sys
+from typing import Annotated
 
 import typer
+from everyvoice.base_cli import make_enum
 from everyvoice.base_cli.interfaces import preprocess_base_command_interface
+from loguru import logger
 from merge_args import merge_args
 
-
-class PreprocessCategories(str, Enum):
-    audio = "audio"
-    text = "text"
+from .. import core
 
 
 @merge_args(preprocess_base_command_interface)
 def preprocess(
-    steps: list[PreprocessCategories] = typer.Option(
-        [cat.value for cat in PreprocessCategories],
-        "-s",
-        "--steps",
-        help="Which preprocessing steps to run. If none are provided, text and audio processing steps are performed.",
-    ),
+    steps: Annotated[  # type: ignore[valid-type]
+        list[make_enum(core.PREPROCESS_CATEGORIES)],  # type: ignore[valid-type]
+        typer.Option(
+            "-s",
+            "--steps",
+            help="Which preprocessing steps to run. If none are provided, text and audio processing steps are performed.",
+        ),
+    ] = core.PREPROCESS_CATEGORIES,
     **kwargs,
 ):
-    """Preprocess audio and text data for StyleTTS2 training."""
-    from everyvoice.utils import spinner
+    """Preprocess data for text-to-wav (StyleTTS2) training
 
-    with spinner():
-        from everyvoice.base_cli.helpers import preprocess_base_command
-
-        from ..ev_config import StyleTTS2Config
-
-    preprocessor, config, _ = preprocess_base_command(
-        model_config=StyleTTS2Config,
-        steps=[step.name for step in steps],
-        **kwargs,
-    )
-
-    if not config.training.ood_raw_data:
-        return
-
-    resolved: dict[str, tuple[Path, object]] = {}
-    for lang, source in config.training.ood_raw_data.items():
-        if source.hf is not None:
-            from huggingface_hub import hf_hub_download
-
-            local_path = Path(
-                hf_hub_download(
-                    source.hf.repo_id,
-                    repo_type="dataset",
-                    filename=source.hf.filename,
-                    revision=source.hf.revision,
-                )
-            )
+    **styletts2 preprocess config/everyvoice-text-to-wav.yaml**
+    """
+    try:
+        config = core.load_config(
+            config_file=kwargs.pop("config_file"), config_args=kwargs.pop("config_args")
+        )
+        core.preprocess(config, steps=[step.name for step in steps], **kwargs)
+    except typer.BadParameter as e:
+        raise e
+    except Exception as e:
+        logger.error(f"{e.__class__.__name__}: {e}")
+        if kwargs.get("debug", False):
+            raise e
         else:
-            local_path = source.local_path
-        resolved[lang] = (local_path, source.text_representation)
-
-    preprocessor.preprocess_ood(resolved)
+            logger.info("Rerun with --debug to see the full stack trace.")
+            sys.exit(1)
