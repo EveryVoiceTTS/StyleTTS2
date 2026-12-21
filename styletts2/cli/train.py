@@ -2,8 +2,8 @@ import sys
 from typing import Annotated
 
 import typer
+from everyvoice import logger
 from everyvoice.base_cli.interfaces import train_base_command_interface
-from loguru import logger
 from merge_args import merge_args
 
 from .. import core
