@@ -21,8 +21,8 @@ def test_build_text_entries_basic():
     assert entries[0]["basename"] == "Hello-world"
     assert entries[0]["speaker"] == "LJ"
     assert entries[0]["language"] == "eng"
-    assert entries[0]["reference_path"] == "ref.wav"
-    assert entries[1]["reference_path"] == "ref.wav"
+    assert entries[0]["reference"] == "ref.wav"
+    assert entries[1]["reference"] == "ref.wav"
 
 
 def test_build_filelist_entries_row_values_override_defaults():
@@ -46,7 +46,7 @@ def test_build_filelist_entries_row_values_override_defaults():
     assert entry["raw_text"] == "This is a test."
     assert entry["speaker"] == "LJ"
     assert entry["language"] == "eng"
-    assert entry["reference_path"] == "row_ref.wav"
+    assert entry["reference"] == "row_ref.wav"
 
 
 def test_build_filelist_entries_missing_columns_fall_back_to_defaults():
@@ -60,7 +60,7 @@ def test_build_filelist_entries_missing_columns_fall_back_to_defaults():
     assert entry["raw_text"] == "DH IH S"
     assert entry["speaker"] == "default_speaker"
     assert entry["language"] == "und"
-    assert entry["reference_path"] == "default_ref.wav"
+    assert entry["reference"] == "default_ref.wav"
     # No basename column, so one is auto-generated from the text
     assert entry["basename"] == "DH-IH-S"
 
@@ -72,7 +72,7 @@ def test_build_filelist_entries_reference_alias_column():
     entries = build_filelist_entries(
         rows, None, "default_speaker", "und", 5, 1.0, 0.3, 0.7
     )
-    assert entries[0]["reference_path"] == "aliased_ref.wav"
+    assert entries[0]["reference"] == "aliased_ref.wav"
 
 
 def test_build_filelist_entries_missing_text_column_raises():
@@ -278,9 +278,9 @@ def test_encode_entries_rejects_unknown_language():
     from unittest import mock
 
     from styletts2.core.synthesize import encode_entries
+    from styletts2.synthesis_types import SynthesisInput
 
-    entries = _entries(["Hello.", "Hallo."])
-    entries[-1]["language"] = "deu"
+    entries = _entries(["Hello.", SynthesisInput("Bonjour.", language="deu")])
     with (
         mock.patch("styletts2.utils.check_text_representation"),
         pytest.raises(ValueError) as e,
@@ -317,3 +317,51 @@ def test_default_language():
     with pytest.raises(ValueError) as e:
         default_language(model, None)
     assert "Cannot determine the default language" in str(e.value)
+
+
+def test_build_text_entries_synthesis_input_overrides():
+    from styletts2.synthesis_types import SynthesisInput
+
+    entries = _entries(
+        [
+            "Plain text.",
+            SynthesisInput(
+                "Own settings.",
+                speaker="S2",
+                language="fra",
+                basename="b2",
+                reference="own.wav",
+            ),
+        ]
+    )
+    assert [e["speaker"] for e in entries] == ["LJ", "S2"]
+    assert [e["language"] for e in entries] == ["eng", "fra"]
+    assert [e["basename"] for e in entries] == ["Plain-text-", "b2"]
+    assert [e["reference"] for e in entries] == ["ref.wav", "own.wav"]
+
+
+def test_build_text_entries_missing_reference_raises():
+    from styletts2.synthesis_types import SynthesisInput
+
+    with pytest.raises(ValueError) as e:
+        _entries([SynthesisInput("Has one.", reference="r.wav"), "Has none."], None)
+    assert "No reference for text 1" in str(e.value)
+
+
+def test_reference_style_is_used_as_is():
+    from unittest import mock
+
+    import torch
+
+    from styletts2.core.synthesize import text_to_wav_synthesis
+
+    model = _stub_model()
+    style = torch.ones(1, 256)
+    entries = [
+        {**e, "tokens": torch.zeros((1, 5), dtype=torch.long)}
+        for e in _entries(["Hello."], style)
+    ]
+    with mock.patch("styletts2.core.synthesize.encode_reference") as encode_reference:
+        list(text_to_wav_synthesis(model, entries))
+    encode_reference.assert_not_called()
+    assert model._synthesize_text.call_args.kwargs["ref_s"] is style

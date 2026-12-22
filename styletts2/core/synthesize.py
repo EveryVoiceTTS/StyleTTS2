@@ -1,4 +1,4 @@
-"""StyleTTS2 synthesis, shared by the CLI and the demo.
+"""StyleTTS2 synthesis, shared by the CLI and the API.
 
 The pipeline: build_text_entries() or build_filelist_entries() -> encode_entries()
 -> text_to_wav_synthesis() -> combine_utterance_chunks() -> write_utterances().
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     import torch
 
     from ..lightning import StyleTTS2
-    from ..synthesis_types import Utterance
+    from ..synthesis_types import SynthesisInput, Utterance
 
 
 def load_model(model_path: Path, device: "torch.device | str") -> "StyleTTS2":
@@ -126,8 +126,8 @@ def _text_entries(
 
 
 def build_text_entries(
-    texts: list[str],
-    reference_path: str,
+    texts: Iterable["str | SynthesisInput"],
+    reference: "str | PathLike | torch.Tensor | None",
     speaker: str,
     language: Optional[str],
     diffusion_steps: int,
@@ -139,21 +139,33 @@ def build_text_entries(
     split_params: tuple[int, int, str, str] = (100, 200, "", ""),
 ) -> list[dict]:
     """Build one synthesis entry per text, or per chunk of it when split_text is
-    set, all sharing the same reference/speaker/language.
+    set.
 
-    The chunks of a text share its basename, its "index", and are numbered by
-    "chunk_index"."""
+    The reference, speaker, language and basename of a SynthesisInput override the
+    defaults. The chunks of a text share its basename, its "index", and are
+    numbered by "chunk_index".
+
+    Raises:
+        ValueError: if a text has no reference, and there is no default one.
+    """
+    from ..synthesis_types import SynthesisInput
+
     entries = []
     for index, t in enumerate(texts):
+        if isinstance(t, str):
+            t = SynthesisInput(t)
+        text_reference = reference if t.reference is None else t.reference
+        if text_reference is None:
+            raise ValueError(f"No reference for text {index}, and no default one.")
         entries += _text_entries(
             index,
-            t,
+            t.text,
             split_text,
             split_params,
-            basename=truncate_basename(slugify(t)),
-            speaker=speaker,
-            language=language,
-            reference_path=reference_path,
+            basename=t.basename or truncate_basename(slugify(t.text)),
+            speaker=t.speaker or speaker,
+            language=t.language or language,
+            reference=text_reference,
             diffusion_steps=diffusion_steps,
             embedding_scale=embedding_scale,
             acoustic_blend=acoustic_blend,
@@ -199,10 +211,10 @@ def build_filelist_entries(
             raise ValueError(
                 f"Filelist row is missing a 'characters' or 'phones' column: {d}"
             )
-        reference_path = (
+        reference = (
             d.get("reference_path") or d.get("reference") or default_reference_path
         )
-        if not reference_path:
+        if not reference:
             raise ValueError(
                 "Missing --reference option, and this filelist row has no"
                 f" 'reference'/'reference_path' column: {d}"
@@ -215,7 +227,7 @@ def build_filelist_entries(
             basename=d.get("basename") or truncate_basename(slugify(raw_text)),
             speaker=d.get("speaker") or default_speaker,
             language=d.get("language") or default_language,
-            reference_path=reference_path,
+            reference=reference,
             diffusion_steps=diffusion_steps,
             embedding_scale=embedding_scale,
             acoustic_blend=acoustic_blend,
@@ -288,11 +300,14 @@ def text_to_wav_synthesis(
     device = model.device
     ref_s_cache: dict[str, torch.Tensor] = {}
     for chunk in entries:
-        reference_path = str(chunk["reference_path"])
+        reference = chunk["reference"]
         with torch.no_grad():
-            if reference_path not in ref_s_cache:
-                ref_s_cache[reference_path] = encode_reference(model, reference_path)
-            ref_s = ref_s_cache[reference_path]
+            if isinstance(reference, torch.Tensor):
+                ref_s = reference
+            else:
+                if str(reference) not in ref_s_cache:
+                    ref_s_cache[str(reference)] = encode_reference(model, reference)
+                ref_s = ref_s_cache[str(reference)]
             language = chunk["language"]
             lang_emb = (
                 model._lang_emb(torch.LongTensor([model.lang2id[language]]))
