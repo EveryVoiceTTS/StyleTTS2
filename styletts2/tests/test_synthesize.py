@@ -4,7 +4,7 @@ import pytest
 
 
 def test_build_text_entries_basic():
-    from styletts2.cli.utils_heavy import build_text_entries
+    from styletts2.core.synthesize import build_text_entries
 
     entries = build_text_entries(
         ["Hello world", "How are you?"],
@@ -26,7 +26,7 @@ def test_build_text_entries_basic():
 
 
 def test_build_filelist_entries_row_values_override_defaults():
-    from styletts2.cli.utils_heavy import build_filelist_entries
+    from styletts2.core.synthesize import build_filelist_entries
 
     rows = [
         {
@@ -50,7 +50,7 @@ def test_build_filelist_entries_row_values_override_defaults():
 
 
 def test_build_filelist_entries_missing_columns_fall_back_to_defaults():
-    from styletts2.cli.utils_heavy import build_filelist_entries
+    from styletts2.core.synthesize import build_filelist_entries
 
     rows = [{"phones": "DH IH S"}]
     entries = build_filelist_entries(
@@ -66,7 +66,7 @@ def test_build_filelist_entries_missing_columns_fall_back_to_defaults():
 
 
 def test_build_filelist_entries_reference_alias_column():
-    from styletts2.cli.utils_heavy import build_filelist_entries
+    from styletts2.core.synthesize import build_filelist_entries
 
     rows = [{"characters": "hi", "reference": "aliased_ref.wav"}]
     entries = build_filelist_entries(
@@ -76,7 +76,7 @@ def test_build_filelist_entries_reference_alias_column():
 
 
 def test_build_filelist_entries_missing_text_column_raises():
-    from styletts2.cli.utils_heavy import build_filelist_entries
+    from styletts2.core.synthesize import build_filelist_entries
 
     rows = [{"speaker": "LJ"}]
     with pytest.raises(ValueError):
@@ -86,7 +86,7 @@ def test_build_filelist_entries_missing_text_column_raises():
 
 
 def test_build_filelist_entries_missing_reference_raises():
-    from styletts2.cli.utils_heavy import build_filelist_entries
+    from styletts2.core.synthesize import build_filelist_entries
 
     rows = [{"characters": "hi"}]
     with pytest.raises(ValueError):
@@ -98,7 +98,7 @@ _CHUNK_SPLIT_PARAMS = (10, 25, "!?.", ":;,")
 
 
 def test_build_text_entries_chunks_long_text():
-    from styletts2.cli.utils_heavy import build_text_entries
+    from styletts2.core.synthesize import build_text_entries
 
     entries = build_text_entries(
         [_CHUNK_TEXT],
@@ -122,10 +122,13 @@ def test_build_text_entries_chunks_long_text():
     # reassembled into a single output file.
     assert len({e["basename"] for e in entries}) == 1
     assert [e["is_last_input_chunk"] for e in entries] == [False, False, True]
+    assert [e["index"] for e in entries] == [0, 0, 0]
+    assert [e["chunk_index"] for e in entries] == [0, 1, 2]
+    assert [e["space_after"] for e in entries] == [True, True, False]
 
 
 def test_build_filelist_entries_chunks_long_text():
-    from styletts2.cli.utils_heavy import build_filelist_entries
+    from styletts2.core.synthesize import build_filelist_entries
 
     rows = [{"basename": "row1", "characters": _CHUNK_TEXT}]
     entries = build_filelist_entries(
@@ -146,7 +149,7 @@ def test_build_filelist_entries_chunks_long_text():
 
 
 def test_build_filelist_entries_no_chunking_by_default():
-    from styletts2.cli.utils_heavy import build_filelist_entries
+    from styletts2.core.synthesize import build_filelist_entries
 
     rows = [{"characters": _CHUNK_TEXT}]
     entries = build_filelist_entries(
@@ -157,62 +160,96 @@ def test_build_filelist_entries_no_chunking_by_default():
     assert entries[0]["is_last_input_chunk"] is True
 
 
-class TestStyleTTS2PredictionWritingWavCallback:
-    """Tests the accumulate-then-flush-on-last-chunk behaviour, mirroring
-    FastSpeech2's chunk reassembly (fs2/tests/test_prediction_writers.py)."""
+def _utterance(index, chunk_index, is_last_chunk, text, n_samples, space_after=True):
+    import torch
 
-    def test_flushes_only_on_last_chunk(self, tmp_path):
-        import numpy as np
+    from styletts2.synthesis_types import Utterance
 
-        from styletts2.cli.utils_heavy import StyleTTS2PredictionWritingWavCallback
+    return Utterance(
+        index=index,
+        chunk_index=chunk_index,
+        is_last_chunk=is_last_chunk,
+        space_after=space_after,
+        text=text,
+        basename="utt1",
+        speaker="default",
+        language="eng",
+        wav=torch.zeros(1, n_samples),
+        sample_rate=16000,
+    )
 
-        callback = StyleTTS2PredictionWritingWavCallback(tmp_path, global_step=0)
 
-        chunk_outputs = [
-            {
-                "wav": np.zeros(100, dtype=np.float32),
-                "sample_rate": 16000,
-                "basename": "utt1",
-                "speaker": "default",
-                "language": "eng",
-                "raw_text": "Chunk one. ",
-                "is_last_input_chunk": False,
-            },
-            {
-                "wav": np.zeros(150, dtype=np.float32),
-                "sample_rate": 16000,
-                "basename": "utt1",
-                "speaker": "default",
-                "language": "eng",
-                "raw_text": "Chunk two.",
-                "is_last_input_chunk": True,
-            },
-        ]
+def test_combine_and_write_chunks(tmp_path):
+    import torchaudio
 
-        for outputs in chunk_outputs:
-            callback.on_predict_batch_end(None, None, outputs, None, 0)
-            if not outputs["is_last_input_chunk"]:
-                # No file written yet -- still accumulating.
-                assert callback.last_file_written is None
+    from styletts2.core.synthesize import combine_utterance_chunks, write_utterances
 
-        assert callback.last_file_written is not None
-        written_files = list((tmp_path / "wav").glob("*.wav"))
-        assert len(written_files) == 1
+    chunks = [
+        _utterance(0, 0, False, "Chunk one.", 100),
+        _utterance(0, 1, True, "Chunk two.", 150, space_after=False),
+        _utterance(1, 0, True, "Other text.", 50, space_after=False),
+    ]
+    written = list(write_utterances(combine_utterance_chunks(chunks), tmp_path, 0))
+    assert [u.text for u in written] == ["Chunk one. Chunk two.", "Other text."]
+    assert [u.wav.shape[-1] for u in written] == [250, 50]
+    assert written[0].is_last_chunk and written[0].chunk_index == 0
 
-        import torchaudio
+    files = list((tmp_path / "wav").glob("*.wav"))
+    assert [f.name for f in files] == ["utt1--default--eng--ckpt=0--pred.wav"]
+    waveform, _ = torchaudio.load(str(files[0]))
+    # The second text has the same name, so it overwrote the first
+    assert waveform.shape[-1] == 50
 
-        waveform, _ = torchaudio.load(str(written_files[0]))
-        # Concatenated length of both chunks' waveforms.
-        assert waveform.shape[-1] == 250
 
-        # Accumulator state is reset after flushing.
-        assert callback.full_wav.numel() == 0
-        assert callback.full_text == ""
-        assert callback.chunk_basenames == []
+def test_combine_missing_last_chunk_raises():
+    from styletts2.core.synthesize import combine_utterance_chunks
 
-    def test_none_output_is_skipped(self, tmp_path):
-        from styletts2.cli.utils_heavy import StyleTTS2PredictionWritingWavCallback
+    chunks = [_utterance(0, 0, False, "Chunk one.", 100)]
+    with pytest.raises(ValueError) as e:
+        list(combine_utterance_chunks(chunks))
+    assert "missing its last chunk" in str(e.value)
 
-        callback = StyleTTS2PredictionWritingWavCallback(tmp_path, global_step=0)
-        callback.on_predict_batch_end(None, None, None, None, 0)
-        assert callback.last_file_written is None
+
+def test_write_chunk_raises(tmp_path):
+    from styletts2.core.synthesize import write_utterances
+
+    with pytest.raises(ValueError) as e:
+        list(write_utterances([_utterance(0, 0, False, "Chunk.", 10)], tmp_path, 0))
+    assert "combine_utterance_chunks" in str(e.value)
+
+
+def test_text_with_bad_chunk_is_skipped_whole():
+    from unittest import mock
+
+    import numpy as np
+    import torch
+
+    from styletts2.core.synthesize import build_text_entries, text_to_wav_synthesis
+
+    def encode(_model, text, _language, _text_representation):
+        if "bad" in text:
+            raise ValueError("cannot encode")
+        return torch.zeros((1, 5), dtype=torch.long)
+
+    model = mock.Mock(device="cpu", lang2id={}, sr=16000)
+    model._synthesize_text.return_value = np.zeros(100, dtype=np.float32)
+    entries = build_text_entries(
+        ["Good one. Then bad.", "Good two."],
+        "ref.wav",
+        "LJ",
+        "eng",
+        5,
+        1.0,
+        0.3,
+        0.7,
+        split_text=True,
+        split_params=_CHUNK_SPLIT_PARAMS,
+    )
+    with (
+        mock.patch("styletts2.utils.encode_text_for_inference", side_effect=encode),
+        mock.patch("styletts2.core.synthesize.load_reference") as load_reference,
+    ):
+        utterances = list(text_to_wav_synthesis(model, entries))
+    assert [(u.index, u.text) for u in utterances] == [(1, "Good two.")]
+    assert utterances[0].wav.shape == (1, 100)
+    load_reference.assert_called_once()

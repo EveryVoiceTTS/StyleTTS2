@@ -237,6 +237,7 @@ class StyleTTS2(L.LightningModule):
         self.config = config
         self.mode = mode
         self.restore_full_state = restore_full_state
+        self.global_step_at_load: int | None = None
 
         # If loading from a checkpoint, we have to first load an empty config, and then initialize in on_load_checkpoint
         if self.config is not None:
@@ -322,9 +323,6 @@ class StyleTTS2(L.LightningModule):
         return self.language_embedding(langs.to(self.device))
 
     def setup(self, stage=None):
-        if stage == "predict":
-            return
-
         p = self._slmadv_params
         self._slmadv = SLMAdversarialLoss(
             self,
@@ -477,6 +475,7 @@ class StyleTTS2(L.LightningModule):
         checkpoint.
         """
         checkpoint = self.check_and_upgrade_checkpoint(checkpoint)
+        self.global_step_at_load = checkpoint.get("global_step")
 
         hp = checkpoint.get("hyper_parameters", {})
         raw_config = hp["config"]
@@ -1573,84 +1572,6 @@ class StyleTTS2(L.LightningModule):
             ref.squeeze().unsqueeze(0),
         )
         return out.cpu().numpy().squeeze()
-
-    @torch.no_grad()
-    def predict_step(self, batch, batch_idx):
-        """Lightning predict step for batch synthesis.
-
-        Expects ``batch`` to be a dict with keys: ``raw_text``, ``basename``,
-        ``speaker``, ``language``, ``reference_path``, and optional synthesis
-        control params (``diffusion_steps``, ``embedding_scale``,
-        ``acoustic_blend``, ``prosody_blend``, ``text_representation``,
-        ``is_last_input_chunk``).
-        """
-        from .utils import _load_reference_mel, encode_text_for_inference
-
-        device = self.device
-        raw_text = batch["raw_text"]
-
-        try:
-            tokens = encode_text_for_inference(
-                self,
-                raw_text,
-                batch.get("language"),
-                batch.get("text_representation"),
-            ).to(device)
-        except ValueError as e:
-            logger.error(f"Skipping {batch.get('basename', raw_text)!r}: {e}")
-            return None
-
-        input_lengths = torch.LongTensor([tokens.size(1)]).to(device)
-
-        if not hasattr(self, "_mel_transform"):
-            from .utils import make_mel_transform
-
-            self._mel_transform = make_mel_transform(self.config).to(device)
-
-        # Reference-style embeddings are expensive to compute (a disk read plus
-        # two encoder forward passes) and, once text chunking is in play, the
-        # same reference_path can recur across many chunks of one utterance --
-        # cache by path so it's only ever computed once per predict() run.
-        reference_path = batch["reference_path"]
-        if not hasattr(self, "_ref_s_cache"):
-            self._ref_s_cache = {}
-        ref_s = self._ref_s_cache.get(str(reference_path))
-        if ref_s is None:
-            ref_mel = _load_reference_mel(
-                reference_path, self.sr, self._mel_transform
-            ).to(device)
-            ref_s = self._encode_reference(ref_mel)
-            self._ref_s_cache[str(reference_path)] = ref_s
-
-        lang_emb = None
-        if (
-            hasattr(self, "language_embedding")
-            and batch.get("language") in self.lang2id
-        ):
-            lang_id = torch.LongTensor([self.lang2id[batch["language"]]])
-            lang_emb = self._lang_emb(lang_id)
-
-        wav = self._synthesize_text(
-            tokens,
-            input_lengths,
-            ref_s=ref_s,
-            diffusion_steps=batch.get("diffusion_steps", 5),
-            embedding_scale=batch.get("embedding_scale", 1.0),
-            acoustic_blend=batch.get("acoustic_blend", 0.3),
-            prosody_blend=batch.get("prosody_blend", 0.7),
-            lang_emb=lang_emb,
-        )
-
-        return {
-            "wav": wav,
-            "sample_rate": self.sr,
-            "basename": batch["basename"],
-            "speaker": batch["speaker"],
-            "language": batch["language"],
-            "raw_text": raw_text,
-            "duration_seconds": len(wav) / self.sr,
-            "is_last_input_chunk": batch.get("is_last_input_chunk", True),
-        }
 
     # ------------------------------------------------------------------
     # Validation

@@ -1,8 +1,4 @@
-"""Core synthesis helpers for StyleTTS2.
-
-Shared by the `everyvoice synthesize text-to-wav` CLI command
-and the `everyvoice demo text-to-wav` Gradio app.
-"""
+"""The `everyvoice synthesize text-to-wav` CLI command."""
 
 from __future__ import annotations
 
@@ -16,108 +12,6 @@ from everyvoice.config.type_definitions import (
     DatasetTextRepresentation,
     SynthesizeOutputFormats,
 )
-
-
-def load_styletts2_model(model_path: Path, device):
-    """Load a StyleTTS2 model and mel transform from a checkpoint"""
-    import torch
-
-    from ..lightning import StyleTTS2
-    from ..utils import make_mel_transform
-
-    checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
-
-    model = StyleTTS2()
-    model.on_load_checkpoint(checkpoint)
-    model.load_state_dict(checkpoint["state_dict"])
-    model.to(device)
-    model.eval()
-
-    mel_transform = make_mel_transform(model.config).to(device)
-    return model, mel_transform
-
-
-def load_reference_style(
-    model,
-    mel_transform,
-    reference_path: Path,
-    device,
-):
-    """Load a reference audio file and return a pre-computed style encoding
-
-    Runs ``_load_reference_mel`` then ``model._encode_reference``, returning
-    ``ref_s`` of shape ``[1, 256]`` on ``device``.  Call this at startup to
-    avoid re-computing on every synthesis request.
-    """
-    import torch
-
-    from ..utils import _load_reference_mel
-
-    with torch.no_grad():
-        ref_mel = _load_reference_mel(reference_path, model.sr, mel_transform).to(
-            device
-        )
-        return model._encode_reference(ref_mel)
-
-
-def synthesize_one(
-    model,
-    mel_transform,
-    text: str,
-    device,
-    reference_path: Path,
-    diffusion_steps: int = 5,
-    embedding_scale: float = 1.0,
-    acoustic_blend: float = 0.3,
-    prosody_blend: float = 0.7,
-    language: str | None = None,
-    text_representation: DatasetTextRepresentation | None = None,
-):
-    """Synthesize a single utterance and return a float32 numpy waveform
-
-    Works only with stage-2 (or finetune) checkpoints that include the
-    diffusion sampler.  Stage-1 checkpoints will raise an AttributeError
-    because ``model._sampler`` does not exist.
-
-    ``language`` selects the language embedding for multilingual checkpoints
-    (must be a key of ``model.lang2id``); ignored for monolingual checkpoints.
-    ``text_representation`` indicates whether ``text`` is raw characters (the
-    default) or already-phonemized IPA; see ``encode_text_for_inference``.
-    """
-    import torch
-
-    from ..utils import _load_reference_mel, encode_text_for_inference
-
-    with torch.no_grad():
-        tokens = encode_text_for_inference(
-            model, text, language, text_representation
-        ).to(device)
-
-        input_lengths = torch.LongTensor([tokens.size(1)]).to(device)
-        ref_mel = _load_reference_mel(reference_path, model.sr, mel_transform).to(
-            device
-        )
-
-        lang_emb = None
-        if hasattr(model, "language_embedding") and language in model.lang2id:
-            lang_id = torch.LongTensor([model.lang2id[language]])
-            lang_emb = model._lang_emb(lang_id)
-
-        return model._synthesize_text(
-            tokens,
-            input_lengths,
-            ref_mel=ref_mel,
-            diffusion_steps=diffusion_steps,
-            embedding_scale=embedding_scale,
-            acoustic_blend=acoustic_blend,
-            prosody_blend=prosody_blend,
-            lang_emb=lang_emb,
-        )
-
-
-# ---------------------------------------------------------------------------
-# CLI command
-# ---------------------------------------------------------------------------
 
 
 def synthesize(
@@ -259,29 +153,24 @@ def synthesize(
     from everyvoice.utils import spinner
 
     with spinner():
-        import lightning as L
         import torch
+        from everyvoice.utils.heavy import get_device_from_accelerator
+        from tqdm import tqdm
 
-        from .utils_heavy import (
-            StyleTTS2SynthesisDataModule,
+        from ..core.synthesize import (
             build_filelist_entries,
             build_text_entries,
-            get_styletts2_synthesis_output_callbacks,
-            get_styletts2_text_split_params,
+            combine_utterance_chunks,
+            get_text_split_params,
+            load_model,
+            text_to_wav_synthesis,
+            write_utterances,
         )
 
-    device = torch.device(
-        "cuda"
-        if (
-            accelerator == "gpu"
-            or (accelerator == "auto" and torch.cuda.is_available())
-        )
-        else "cpu"
-    )
+    device = get_device_from_accelerator(accelerator)
 
     logger.info(f"Loading StyleTTS2 model from {model_path}")
-    model, mel_transform = load_styletts2_model(model_path, device)
-    model._mel_transform = mel_transform
+    model = load_model(model_path, device)
 
     language = language or next(iter(model.lang2id.keys()), None)
     if language is None:
@@ -289,12 +178,7 @@ def synthesize(
             "Cannot determine the default language, please provide the --language option."
         )
 
-    state = torch.load(model_path, map_location="cpu", weights_only=True)
-    global_step = int(state.get("global_step", 0))
-
-    split_text, split_params = get_styletts2_text_split_params(
-        model, language, text_representation
-    )
+    split_text, split_params = get_text_split_params(model, language)
 
     try:
         if text:
@@ -312,7 +196,7 @@ def synthesize(
                 split_params=split_params,
             )
         else:
-            assert filelist is not None
+            assert filelist is not None and model.config is not None
             filelist_loader = model.config["ev_config"].training.filelist_loader
             entries = build_filelist_entries(
                 filelist_loader(filelist),
@@ -330,26 +214,22 @@ def synthesize(
         logger.error(str(e))
         sys.exit(1)
 
-    callbacks = get_styletts2_synthesis_output_callbacks(
-        output_types,
-        output_dir,
-        global_step,
-        model.sr,
-        simple_filenames=simple_filenames,
-    )
-    if not callbacks:
+    if SynthesizeOutputFormats.wav not in output_types:
         logger.warning("No output format requested; nothing to do.")
         return
 
-    datamodule = StyleTTS2SynthesisDataModule(entries)
-
-    trainer = L.Trainer(
-        accelerator=accelerator,
-        callbacks=list(callbacks.values()),
-        logger=False,
-        enable_progress_bar=True,
-        enable_model_summary=False,
-    )
-    trainer.predict(model, datamodule=datamodule)
+    with torch.no_grad():
+        chunks = tqdm(
+            text_to_wav_synthesis(model, entries),
+            desc="Synthesizing",
+            total=len(entries),
+        )
+        for _ in write_utterances(
+            combine_utterance_chunks(chunks),
+            output_dir,
+            model.global_step_at_load or 0,
+            simple_filenames=simple_filenames,
+        ):
+            pass
 
     logger.info(f"Synthesis complete. Output saved to {output_dir}")
