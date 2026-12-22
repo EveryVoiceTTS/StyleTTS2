@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from everyvoice import logger
-from everyvoice.config.type_definitions import DatasetTextRepresentation
+from everyvoice.config.type_definitions import (
+    DatasetTextRepresentation,
+    SynthesizeOutputFormats,
+)
 from everyvoice.text.textsplit import chunk_text_with_spacing, resolve_split_params
 from everyvoice.utils import slugify, truncate_basename
 
@@ -369,6 +372,23 @@ def combine_utterance_chunks(
         else:
             wav = torch.cat([chunk.wav for chunk in chunks], dim=-1)
             yield combine_chunk_texts(chunks, wav=wav)
+
+
+def check_output_types(
+    output_types: Iterable[SynthesizeOutputFormats | str],
+) -> list[SynthesizeOutputFormats]:
+    """Convert output_types to SynthesizeOutputFormats.
+
+    Raises:
+        ValueError: for a format StyleTTS2 can't write yet: anything but wav.
+    """
+    formats = [SynthesizeOutputFormats(t) for t in output_types]
+    unsupported = [f.value for f in formats if f != SynthesizeOutputFormats.wav]
+    if unsupported:
+        raise ValueError(
+            "StyleTTS2 can only write wav files for now, not: " + ", ".join(unsupported)
+        )
+    return formats
 
 
 def write_utterances(

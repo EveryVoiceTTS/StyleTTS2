@@ -13,6 +13,20 @@ from everyvoice.config.type_definitions import (
     SynthesizeOutputFormats,
 )
 
+# Light: core.synthesize imports torch only inside its functions
+from ..core.synthesize import (
+    build_filelist_entries,
+    build_text_entries,
+    check_output_types,
+    combine_utterance_chunks,
+    default_language,
+    encode_entries,
+    get_text_split_params,
+    load_model,
+    text_to_wav_synthesis,
+    write_utterances,
+)
+
 
 def synthesize(
     model_path: Path = typer.Argument(
@@ -150,23 +164,16 @@ def synthesize(
             "Missing --reference option, which is required when using --text."
         )
 
+    try:
+        check_output_types(output_types)
+    except ValueError as e:
+        raise typer.BadParameter(str(e))
+
     from everyvoice.utils import spinner
 
     with spinner():
         from everyvoice.utils.heavy import get_device_from_accelerator
         from tqdm import tqdm
-
-        from ..core.synthesize import (
-            build_filelist_entries,
-            build_text_entries,
-            combine_utterance_chunks,
-            default_language,
-            encode_entries,
-            get_text_split_params,
-            load_model,
-            text_to_wav_synthesis,
-            write_utterances,
-        )
 
     device = get_device_from_accelerator(accelerator)
 

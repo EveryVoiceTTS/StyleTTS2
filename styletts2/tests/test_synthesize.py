@@ -365,3 +365,13 @@ def test_reference_style_is_used_as_is():
         list(text_to_wav_synthesis(model, entries))
     encode_reference.assert_not_called()
     assert model._synthesize_text.call_args.kwargs["ref_s"] is style
+
+
+def test_write_to_files_rejects_unsupported_formats_right_away(tmp_path):
+    from styletts2.api import write_to_files
+
+    # Raises before iterating, so before any utterance is needed
+    with pytest.raises(ValueError) as e:
+        write_to_files(iter([]), _stub_model(), tmp_path, ["wav", "textgrid"])
+    assert str(e.value) == "StyleTTS2 can only write wav files for now, not: textgrid"
+    assert list(write_to_files([], _stub_model(), tmp_path, ["wav"])) == []

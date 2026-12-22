@@ -16,12 +16,15 @@ __all__ = [
 ]
 
 import multiprocessing as mp
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from everyvoice.config.type_definitions import DatasetTextRepresentation
+from everyvoice.config.type_definitions import (
+    DatasetTextRepresentation,
+    SynthesizeOutputFormats,
+)
 
 from . import core
 from .ev_config import StyleTTS2Config
@@ -179,24 +182,26 @@ def synthesize_to_files(
     model: "StyleTTS2",
     texts: Iterable[str | SynthesisInput] | str | SynthesisInput,
     output_dir: Path | str,
+    output_types: Sequence[SynthesizeOutputFormats | str],
     *,
     simple_filenames: bool = False,
     **text_to_wav_args,
 ) -> None:
-    """Synthesize texts and write their wav files: synthesize() and
-    write_to_files() in one call.
+    """Synthesize texts and write their files: synthesize() and write_to_files()
+    in one call.
 
     Args:
         model: see text_to_wav()
         texts: see text_to_wav()
         output_dir: see write_to_files()
+        output_types: see write_to_files()
         simple_filenames: see write_to_files()
         **text_to_wav_args: see text_to_wav()
     """
     utterances = synthesize(model, texts, **text_to_wav_args)
     # Nothing runs until the generators are iterated through
     for _ in write_to_files(
-        utterances, model, output_dir, simple_filenames=simple_filenames
+        utterances, model, output_dir, output_types, simple_filenames=simple_filenames
     ):
         pass
 
@@ -320,10 +325,11 @@ def write_to_files(
     utterances: Iterable[Utterance],
     model: "StyleTTS2",
     output_dir: Path | str,
+    output_types: Sequence[SynthesizeOutputFormats | str],
     *,
     simple_filenames: bool = False,
 ) -> Iterator[Utterance]:
-    """Write the wav file of each synthesized text from combine_chunks(), as the
+    """Write the files of each synthesized text from combine_chunks(), as the
     `everyvoice synthesize text-to-wav` command does, and yield it unchanged.
 
     The files are written as the utterances go through: iterate over the result,
@@ -333,18 +339,22 @@ def write_to_files(
         utterances: as yielded by combine_chunks()
         model: the model that synthesized utterances, for its training step,
             which is part of the file names
-        output_dir: the directory to write to, in a "wav" subdirectory
+        output_dir: the directory to write to, in subdirectories by output type
+        output_types: the formats to write; only "wav" for now
         simple_filenames: if set, name files only by their basenames
 
-    Yields: each utterance, after writing its file.
+    Yields: each utterance, after writing its files.
 
     Raises:
-        ValueError: if an utterance is only a chunk of a text: apply
-            combine_chunks() first.
+        ValueError: if output_types has a format other than "wav", or if an
+            utterance is only a chunk of a text: apply combine_chunks() first.
     """
-    from .core.synthesize import write_utterances
+    from .core.synthesize import check_output_types, write_utterances
 
-    yield from write_utterances(
+    # Check output_types now, before iteration starts
+    if SynthesizeOutputFormats.wav not in check_output_types(output_types):
+        return iter(utterances)
+    return write_utterances(
         utterances,
         Path(output_dir),
         model.global_step_at_load or 0,
