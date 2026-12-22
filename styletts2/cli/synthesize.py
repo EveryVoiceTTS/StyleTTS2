@@ -153,7 +153,6 @@ def synthesize(
     from everyvoice.utils import spinner
 
     with spinner():
-        import torch
         from everyvoice.utils.heavy import get_device_from_accelerator
         from tqdm import tqdm
 
@@ -161,6 +160,8 @@ def synthesize(
             build_filelist_entries,
             build_text_entries,
             combine_utterance_chunks,
+            default_language,
+            encode_entries,
             get_text_split_params,
             load_model,
             text_to_wav_synthesis,
@@ -172,15 +173,9 @@ def synthesize(
     logger.info(f"Loading StyleTTS2 model from {model_path}")
     model = load_model(model_path, device)
 
-    language = language or next(iter(model.lang2id.keys()), None)
-    if language is None:
-        raise typer.BadParameter(
-            "Cannot determine the default language, please provide the --language option."
-        )
-
-    split_text, split_params = get_text_split_params(model, language)
-
     try:
+        language = default_language(model, language)
+        split_text, split_params = get_text_split_params(model, language)
         if text:
             entries = build_text_entries(
                 text,
@@ -210,6 +205,7 @@ def synthesize(
                 split_text=split_text,
                 split_params=split_params,
             )
+        entries = encode_entries(model, entries)
     except ValueError as e:
         logger.error(str(e))
         sys.exit(1)
@@ -218,18 +214,15 @@ def synthesize(
         logger.warning("No output format requested; nothing to do.")
         return
 
-    with torch.no_grad():
-        chunks = tqdm(
-            text_to_wav_synthesis(model, entries),
-            desc="Synthesizing",
-            total=len(entries),
-        )
-        for _ in write_utterances(
-            combine_utterance_chunks(chunks),
-            output_dir,
-            model.global_step_at_load or 0,
-            simple_filenames=simple_filenames,
-        ):
-            pass
+    chunks = tqdm(
+        text_to_wav_synthesis(model, entries), desc="Synthesizing", total=len(entries)
+    )
+    for _ in write_utterances(
+        combine_utterance_chunks(chunks),
+        output_dir,
+        model.global_step_at_load or 0,
+        simple_filenames=simple_filenames,
+    ):
+        pass
 
     logger.info(f"Synthesis complete. Output saved to {output_dir}")

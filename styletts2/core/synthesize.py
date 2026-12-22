@@ -1,7 +1,7 @@
 """StyleTTS2 synthesis, shared by the CLI and the demo.
 
-The pipeline: build_text_entries() or build_filelist_entries() -> text_to_wav_synthesis()
--> combine_utterance_chunks() -> write_utterances(), run under torch.no_grad().
+The pipeline: build_text_entries() or build_filelist_entries() -> encode_entries()
+-> text_to_wav_synthesis() -> combine_utterance_chunks() -> write_utterances().
 """
 
 from __future__ import annotations
@@ -24,7 +24,10 @@ if TYPE_CHECKING:
 
 
 def load_model(model_path: Path, device: "torch.device | str") -> "StyleTTS2":
-    """Load a StyleTTS2 model from a checkpoint, in eval mode, on device."""
+    """Load a StyleTTS2 model from a checkpoint, in eval mode, on device.
+
+    Warns if it is a stage 1 checkpoint, whose diffusion model is untrained.
+    """
     import torch
 
     from ..lightning import StyleTTS2
@@ -35,10 +38,15 @@ def load_model(model_path: Path, device: "torch.device | str") -> "StyleTTS2":
     model.load_state_dict(checkpoint["state_dict"])
     model.to(device)
     model.eval()
+    if model.mode == "first":
+        logger.warning(
+            f"{model_path} is a stage 1 checkpoint: its diffusion model is untrained,"
+            " so expect poor synthesis. Use a stage 2 or finetune checkpoint instead."
+        )
     return model
 
 
-def load_reference(
+def encode_reference(
     model: "StyleTTS2", reference_path: str | PathLike
 ) -> "torch.Tensor":
     """Compute the style encoding of a reference audio file, [1, 256], on the
@@ -53,16 +61,44 @@ def load_reference(
         return model._encode_reference(ref_mel.to(model.device))
 
 
+def default_language(model: "StyleTTS2", language: Optional[str]) -> str:
+    """Return language, or else the model's first language, logged if the model
+    has several.
+
+    Raises:
+        ValueError: if language is not given and the model has no languages.
+    """
+    if language:
+        return language
+    languages = list(model.lang2id)
+    if not languages:
+        raise ValueError("Cannot determine the default language: please provide one.")
+    if len(languages) > 1:
+        logger.info(
+            f"No language given: using {languages[0]!r}, the first of the model's"
+            f" languages {languages}."
+        )
+    return languages[0]
+
+
 def get_text_split_params(
-    model: "StyleTTS2", language: Optional[str]
+    model: "StyleTTS2", language: Optional[str], split_text: Optional[bool] = None
 ) -> tuple[bool, tuple[int, int, str, str]]:
     """Calculate text-chunking parameters for StyleTTS2.
 
     StyleTTS2 has no per-model length statistics, so only the boundaries depend on
     the checkpoint's TextConfig.
+
+    Args:
+        split_text: whether to split long texts into chunks; None means use the
+            model's text config (text.split_text)
     """
     assert model.config is not None
-    return resolve_split_params(model.config["ev_config"].text, language)
+    text_config = model.config["ev_config"].text
+    if split_text is not None and split_text != text_config.split_text:
+        # resolve_split_params() only looks up boundaries when text.split_text is set
+        text_config = text_config.model_copy(update={"split_text": split_text})
+    return resolve_split_params(text_config, language)
 
 
 def _text_entries(
@@ -176,9 +212,9 @@ def build_filelist_entries(
             raw_text,
             split_text,
             split_params,
-            basename=d.get("basename", truncate_basename(slugify(raw_text))),
-            speaker=d.get("speaker", default_speaker),
-            language=d.get("language", default_language),
+            basename=d.get("basename") or truncate_basename(slugify(raw_text)),
+            speaker=d.get("speaker") or default_speaker,
+            language=d.get("language") or default_language,
             reference_path=reference_path,
             diffusion_steps=diffusion_steps,
             embedding_scale=embedding_scale,
@@ -189,70 +225,103 @@ def build_filelist_entries(
     return entries
 
 
+def encode_entries(model: "StyleTTS2", entries: Iterable[dict]) -> list[dict]:
+    """Check the entries against the model, and add the "tokens" of each one.
+
+    A text with a chunk that can't be encoded is skipped whole, and logged.
+
+    Args:
+        entries: as from build_text_entries() or build_filelist_entries()
+
+    Raises:
+        ValueError: if the model can't synthesize the entries' text
+            representation, or doesn't know their language.
+        NotImplementedError: see check_text_representation().
+    """
+    import itertools
+
+    from ..utils import check_text_representation, encode_text_for_inference
+
+    entries = list(entries)
+    for text_representation in {e["text_representation"] for e in entries}:
+        check_text_representation(model, text_representation)
+    languages = list(model.lang2id)
+    unknown = {e["language"] for e in entries}.difference(languages)
+    if languages and unknown:
+        raise ValueError(
+            f"This model doesn't know language(s) {sorted(unknown)}: use one of"
+            f" {languages}."
+        )
+
+    encoded = []
+    for _, group in itertools.groupby(entries, key=lambda e: e["index"]):
+        chunks = list(group)
+        try:
+            encoded += [
+                {
+                    **c,
+                    "tokens": encode_text_for_inference(
+                        model, c["raw_text"], c["language"], c["text_representation"]
+                    ),
+                }
+                for c in chunks
+            ]
+        except ValueError as e:
+            logger.error(f"Skipping {chunks[0]['basename']!r}: {e}")
+    return encoded
+
+
 def text_to_wav_synthesis(
     model: "StyleTTS2", entries: Iterable[dict]
 ) -> Iterator["Utterance"]:
     """Synthesize each entry, yielding one Utterance per chunk.
 
-    A text with a chunk that can't be encoded is skipped whole, and logged.
-    Each reference is encoded once per call.
+    Each reference file is encoded once per call.
 
     Args:
-        entries: as from build_text_entries() or build_filelist_entries()
+        entries: as from encode_entries()
     """
-    import itertools
-
     import torch
 
     from ..synthesis_types import Utterance
-    from ..utils import encode_text_for_inference
 
     device = model.device
     ref_s_cache: dict[str, torch.Tensor] = {}
-    for _, group in itertools.groupby(entries, key=lambda e: e["index"]):
-        chunks = list(group)
-        try:
-            chunk_tokens = [
-                encode_text_for_inference(
-                    model, c["raw_text"], c["language"], c["text_representation"]
-                )
-                for c in chunks
-            ]
-        except ValueError as e:
-            logger.error(f"Skipping {chunks[0]['basename']!r}: {e}")
-            continue
-        for chunk, tokens in zip(chunks, chunk_tokens):
-            reference_path = str(chunk["reference_path"])
+    for chunk in entries:
+        reference_path = str(chunk["reference_path"])
+        with torch.no_grad():
             if reference_path not in ref_s_cache:
-                ref_s_cache[reference_path] = load_reference(model, reference_path)
+                ref_s_cache[reference_path] = encode_reference(model, reference_path)
+            ref_s = ref_s_cache[reference_path]
             language = chunk["language"]
             lang_emb = (
                 model._lang_emb(torch.LongTensor([model.lang2id[language]]))
                 if language in model.lang2id
                 else None
             )
+            tokens = chunk["tokens"]
             wav = model._synthesize_text(
                 tokens.to(device),
                 torch.LongTensor([tokens.size(1)]).to(device),
-                ref_s=ref_s_cache[reference_path],
+                ref_s=ref_s,
                 diffusion_steps=chunk["diffusion_steps"],
                 embedding_scale=chunk["embedding_scale"],
                 acoustic_blend=chunk["acoustic_blend"],
                 prosody_blend=chunk["prosody_blend"],
                 lang_emb=lang_emb,
             )
-            yield Utterance(
-                index=chunk["index"],
-                chunk_index=chunk["chunk_index"],
-                is_last_chunk=chunk["is_last_input_chunk"],
-                space_after=chunk["space_after"],
-                text=chunk["raw_text"],
-                basename=chunk["basename"],
-                speaker=chunk["speaker"],
-                language=language,
-                wav=torch.from_numpy(wav).unsqueeze(0),
-                sample_rate=model.sr,
-            )
+        yield Utterance(
+            index=chunk["index"],
+            chunk_index=chunk["chunk_index"],
+            is_last_chunk=chunk["is_last_input_chunk"],
+            space_after=chunk["space_after"],
+            text=chunk["raw_text"],
+            basename=chunk["basename"],
+            speaker=chunk["speaker"],
+            language=language,
+            wav=torch.from_numpy(wav).unsqueeze(0),
+            sample_rate=model.sr,
+        )
 
 
 def combine_utterance_chunks(

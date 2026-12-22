@@ -39,6 +39,53 @@ def _load_reference_mel(path: str | PathLike, target_sr, mel_transform):
     return (torch.log(1e-5 + mel.unsqueeze(0)) - MEL_MEAN) / MEL_STD
 
 
+def check_text_representation(model, text_representation) -> None:
+    """Raise an error if the model can't synthesize text in text_representation.
+
+    Raises:
+        ValueError: if the checkpoint has no attached EveryVoice config, or if
+            text_representation is incompatible with the model's trained
+            representation.
+        NotImplementedError: if the model was trained on phonological features,
+            or text_representation is arpabet, which StyleTTS2 inference does not
+            support.
+    """
+    from everyvoice.config.type_definitions import (
+        DatasetTextRepresentation,
+        TargetTrainingTextRepresentationLevel,
+    )
+
+    if not isinstance(model.config, dict) or "ev_config" not in model.config:
+        raise ValueError(
+            "This checkpoint has no EveryVoice configuration attached "
+            "('ev_config'), so text cannot be normalized/phonemized for "
+            "inference. This feature requires a model trained via "
+            "'everyvoice train text-to-wav'."
+        )
+    target_level = model.config["ev_config"].model.target_text_representation_level
+
+    if target_level == TargetTrainingTextRepresentationLevel.phonological_features:
+        raise NotImplementedError(
+            "StyleTTS2 inference does not support phonological_features-trained "
+            "checkpoints; only 'characters' and 'phones' are supported."
+        )
+
+    if (
+        target_level == TargetTrainingTextRepresentationLevel.characters
+        and text_representation != DatasetTextRepresentation.characters
+    ):
+        raise ValueError(
+            f"Your model was trained on {target_level.value} but you provided "
+            f"{text_representation.value} which is incompatible."
+        )
+
+    if text_representation == DatasetTextRepresentation.arpabet:
+        raise NotImplementedError(
+            "StyleTTS2 inference does not yet support arpabet input; use "
+            "'characters' or 'phones'."
+        )
+
+
 def encode_text_for_inference(
     model,
     raw_text: str,
@@ -66,11 +113,9 @@ def encode_text_for_inference(
         A ``[1, T]`` LongTensor on CPU; move it to the target device before use.
 
     Raises:
-        ValueError: if the checkpoint has no attached EveryVoice config, if
-            ``text_representation`` is incompatible with the model's trained
-            representation, or if the text produces no tokens.
-        NotImplementedError: if the model was trained on phonological features,
-            which StyleTTS2 inference does not support.
+        ValueError: if the text produces no tokens, or for the reasons given by
+            check_text_representation().
+        NotImplementedError: see check_text_representation().
     """
     from everyvoice.config.type_definitions import (
         DatasetTextRepresentation,
@@ -84,30 +129,9 @@ def encode_text_for_inference(
     if text_representation is None:
         text_representation = DatasetTextRepresentation.characters
 
-    if not isinstance(model.config, dict) or "ev_config" not in model.config:
-        raise ValueError(
-            "This checkpoint has no EveryVoice configuration attached "
-            "('ev_config'), so text cannot be normalized/phonemized for "
-            "inference. This feature requires a model trained via "
-            "'everyvoice train text-to-wav'."
-        )
+    check_text_representation(model, text_representation)
     ev_config = model.config["ev_config"]
     target_level = ev_config.model.target_text_representation_level
-
-    if target_level == TargetTrainingTextRepresentationLevel.phonological_features:
-        raise NotImplementedError(
-            "StyleTTS2 inference does not support phonological_features-trained "
-            "checkpoints; only 'characters' and 'phones' are supported."
-        )
-
-    if (
-        target_level == TargetTrainingTextRepresentationLevel.characters
-        and text_representation != DatasetTextRepresentation.characters
-    ):
-        raise ValueError(
-            f"Your model was trained on {target_level.value} but you provided "
-            f"{text_representation.value} which is incompatible."
-        )
 
     if not hasattr(model, "_text_processor"):
         model._text_processor = TextProcessor(
@@ -116,12 +140,6 @@ def encode_text_for_inference(
     if not hasattr(model, "_ev_encoder"):
         model._ev_encoder = EVStyleTTS2TextEncoder(
             ev_config.text, ev_config.pretrained.pretrained_symbols
-        )
-
-    if text_representation == DatasetTextRepresentation.arpabet:
-        raise NotImplementedError(
-            "StyleTTS2 inference does not yet support arpabet input; use "
-            "'characters' or 'phones'."
         )
 
     if language is None:

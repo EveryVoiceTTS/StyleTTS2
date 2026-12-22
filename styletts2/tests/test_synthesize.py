@@ -218,24 +218,24 @@ def test_write_chunk_raises(tmp_path):
     assert "combine_utterance_chunks" in str(e.value)
 
 
-def test_text_with_bad_chunk_is_skipped_whole():
+def _stub_model():
+    """A stand-in StyleTTS2 model, for the steps after text encoding."""
     from unittest import mock
 
     import numpy as np
-    import torch
 
-    from styletts2.core.synthesize import build_text_entries, text_to_wav_synthesis
-
-    def encode(_model, text, _language, _text_representation):
-        if "bad" in text:
-            raise ValueError("cannot encode")
-        return torch.zeros((1, 5), dtype=torch.long)
-
-    model = mock.Mock(device="cpu", lang2id={}, sr=16000)
+    model = mock.Mock(device="cpu", lang2id={"eng": 0, "fra": 1}, sr=16000)
+    model._lang_emb.return_value = None
     model._synthesize_text.return_value = np.zeros(100, dtype=np.float32)
-    entries = build_text_entries(
-        ["Good one. Then bad.", "Good two."],
-        "ref.wav",
+    return model
+
+
+def _entries(texts, reference="ref.wav", **kwargs):
+    from styletts2.core.synthesize import build_text_entries
+
+    return build_text_entries(
+        texts,
+        reference,
         "LJ",
         "eng",
         5,
@@ -244,12 +244,76 @@ def test_text_with_bad_chunk_is_skipped_whole():
         0.7,
         split_text=True,
         split_params=_CHUNK_SPLIT_PARAMS,
+        **kwargs,
     )
+
+
+def _encode(_model, text, _language, _text_representation):
+    import torch
+
+    if "bad" in text:
+        raise ValueError("cannot encode")
+    return torch.zeros((1, 5), dtype=torch.long)
+
+
+def test_text_with_bad_chunk_is_skipped_whole():
+    from unittest import mock
+
+    from styletts2.core.synthesize import encode_entries, text_to_wav_synthesis
+
+    model = _stub_model()
     with (
-        mock.patch("styletts2.utils.encode_text_for_inference", side_effect=encode),
-        mock.patch("styletts2.core.synthesize.load_reference") as load_reference,
+        mock.patch("styletts2.utils.check_text_representation"),
+        mock.patch("styletts2.utils.encode_text_for_inference", side_effect=_encode),
+        mock.patch("styletts2.core.synthesize.encode_reference") as encode_reference,
     ):
+        entries = encode_entries(model, _entries(["Good one. Then bad.", "Good two."]))
         utterances = list(text_to_wav_synthesis(model, entries))
     assert [(u.index, u.text) for u in utterances] == [(1, "Good two.")]
     assert utterances[0].wav.shape == (1, 100)
-    load_reference.assert_called_once()
+    encode_reference.assert_called_once()
+
+
+def test_encode_entries_rejects_unknown_language():
+    from unittest import mock
+
+    from styletts2.core.synthesize import encode_entries
+
+    entries = _entries(["Hello.", "Hallo."])
+    entries[-1]["language"] = "deu"
+    with (
+        mock.patch("styletts2.utils.check_text_representation"),
+        pytest.raises(ValueError) as e,
+    ):
+        encode_entries(_stub_model(), entries)
+    assert "['deu']" in str(e.value)
+    assert "['eng', 'fra']" in str(e.value)
+
+
+def test_encode_entries_checks_text_representation():
+    from unittest import mock
+
+    from styletts2.core.synthesize import encode_entries
+
+    with (
+        mock.patch(
+            "styletts2.utils.check_text_representation",
+            side_effect=ValueError("incompatible"),
+        ) as check,
+        pytest.raises(ValueError) as e,
+    ):
+        encode_entries(_stub_model(), _entries(["Hello.", "World."]))
+    assert str(e.value) == "incompatible"
+    check.assert_called_once()  # once per distinct representation, not per text
+
+
+def test_default_language():
+    from styletts2.core.synthesize import default_language
+
+    model = _stub_model()
+    assert default_language(model, "fra") == "fra"
+    assert default_language(model, None) == "eng"
+    model.lang2id = {}
+    with pytest.raises(ValueError) as e:
+        default_language(model, None)
+    assert "Cannot determine the default language" in str(e.value)
