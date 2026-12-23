@@ -169,15 +169,23 @@ def build_model(mode="second", restore_full_state=True, **native_overrides):
 
 
 def saved_checkpoint(model, sigma_data=None) -> dict:
-    """Save model the way training does, optionally with an estimated sigma_data."""
-    if sigma_data is not None:
-        model.config["model_params"]["diffusion"]["dist"]["sigma_data"] = sigma_data
+    """Save model the way training does, optionally with an estimated sigma_data
+    (set in the saved config only: model is not modified)."""
     checkpoint: dict = {"state_dict": model.state_dict()}
     model.on_save_checkpoint(checkpoint)
+    if sigma_data is not None:
+        config = checkpoint["hyper_parameters"]["config"]
+        config["model_params"]["diffusion"]["dist"]["sigma_data"] = sigma_data
     buffer = io.BytesIO()
     torch.save(checkpoint, buffer)
     buffer.seek(0)
     return torch.load(buffer, weights_only=True)
+
+
+@pytest.fixture(scope="session")
+def default_model():
+    """build_model() with its defaults, built once: tests must not modify it."""
+    return build_model()
 
 
 @pytest.mark.filterwarnings("ignore:.*mel filterbank has all zero values.*:UserWarning")
@@ -185,8 +193,8 @@ class TestResumeFromCheckpoint:
     """on_load_checkpoint on a module built from a config, i.e. when training
     continues a checkpoint's full training state."""
 
-    def test_keeps_live_module(self):
-        checkpoint = saved_checkpoint(build_model(), sigma_data=0.42)
+    def test_keeps_live_module(self, default_model):
+        checkpoint = saved_checkpoint(default_model, sigma_data=0.42)
         model = build_model(max_len=123, loss_params={"lambda_mel": 7.0})
         slmadv = model._slmadv
         frozen = [p.requires_grad for p in model.text_encoder.parameters()]
@@ -199,14 +207,14 @@ class TestResumeFromCheckpoint:
         assert model.diffusion.diffusion.sigma_data == 0.42
         assert model.config["model_params"]["diffusion"]["dist"]["sigma_data"] == 0.42
 
-    def test_changed_optimizer_raises(self):
-        checkpoint = saved_checkpoint(build_model())
+    def test_changed_optimizer_raises(self, default_model):
+        checkpoint = saved_checkpoint(default_model)
         model = build_model(optimizer_params={"lr": 5e-6})
         with pytest.raises(ValueError, match="optimizer_params"):
             model.on_load_checkpoint(checkpoint)
 
-    def test_other_mode_raises(self):
-        checkpoint = saved_checkpoint(build_model(mode="second"))
+    def test_other_mode_raises(self, default_model):
+        checkpoint = saved_checkpoint(default_model)  # mode="second"
         model = build_model(mode="finetune")
         with pytest.raises(ValueError, match="--mode second"):
             model.on_load_checkpoint(checkpoint)
@@ -229,10 +237,10 @@ class TestWeightsOnlyFinetune:
     """setup() with training.finetune_checkpoint (pretrained_model) and
     training.finetune_mode: weights-only, the default."""
 
-    def test_loads_weights_and_sigma_data(self, tmp_path):
+    def test_loads_weights_and_sigma_data(self, default_model, tmp_path):
         from everyvoice.tests.stubs import capture_logs, flatten_log
 
-        source = build_model()
+        source = default_model
         path = tmp_path / "source.ckpt"
         torch.save(saved_checkpoint(source, sigma_data=0.42), path)
         with capture_logs() as logs:
